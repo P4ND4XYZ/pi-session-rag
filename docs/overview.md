@@ -1,10 +1,10 @@
 # 概要と共通の利用条件
 
-`pi-rag` は、Windows 上で Pi v3 のセッション履歴を取り込み、日本語のクエリで関連する記録とその出典を探す CLI です。初版は検索結果を返すまでとし、回答の生成は行いません。
+`pi-rag` はPi v3 のセッション履歴を取り込み、日本語のクエリで関連する記録を探す CLI です。
 
 ## 保存先とモデル設定
 
-DB は `%LOCALAPPDATA%\pi_session_rag\pi-rag.db`、設定ファイルは `%LOCALAPPDATA%\pi_session_rag\config.toml` に置きます。作業ディレクトリが変わっても同じ設定と DB を使います。
+DB は `%LOCALAPPDATA%\pi_session_rag\pi-rag.db`、設定ファイルは `%LOCALAPPDATA%\pi_session_rag\config.toml` に置きます。
 
 候補抽出には `ruri-v3-130m`、候補の再順位付けには `ruri-v3-reranker-310m` を使います。モデルは事前に任意の場所に用意し、ONNX とトークナイザーのファイルをそれぞれ設定します。
 
