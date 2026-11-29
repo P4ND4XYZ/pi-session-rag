@@ -66,7 +66,7 @@ pub fn search(
     validate_embedding(&vector)?;
     let mut stmt = conn.prepare(
         "SELECT c.id, e.id, s.pi_session_id, e.pi_entry_id, s.source_path, e.kind,
-                e.body, c.start_byte, c.end_byte, b.vector
+                e.body, c.start_byte, c.end_byte, b.vector, c.embedding_id
          FROM chunks c
          JOIN entries e ON c.entry_id = e.id
          JOIN sessions s ON e.session_id = s.id
@@ -75,10 +75,15 @@ pub fn search(
          ORDER BY c.id",
     )?;
     let mut rows = stmt.query([])?;
+    let mut seen_embeddings = HashSet::new();
     let mut semantic = Vec::new();
     let mut literal = Vec::new();
 
     while let Some(row) = rows.next()? {
+        // Rows are ordered by chunk ID, so the first searchable chunk represents the embedding.
+        if !seen_embeddings.insert(row.get::<_, i64>(10)?) {
+            continue;
+        }
         let body = row
             .get_ref(6)?
             .as_str()

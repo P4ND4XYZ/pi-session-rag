@@ -140,6 +140,85 @@ fn deduplicated_hit_keeps_both_scores_from_the_winning_snippet() {
 }
 
 #[test]
+fn shared_embedding_uses_first_searchable_chunk_across_sessions() {
+    let dir = TestDir::new();
+    let excluded = dir.0.join("tool.jsonl");
+    let first = dir.0.join("z-first.jsonl");
+    let later = dir.0.join("a-later.jsonl");
+    fs::write(
+        &excluded,
+        r#"{"type":"session","version":3,"id":"tool"}
+{"type":"message","id":"tool","message":{"role":"toolResult","toolName":"bash","content":"unrelated"}}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &first,
+        r#"{"type":"session","version":3,"id":"z-first"}
+{"type":"message","id":"original","message":{"role":"assistant","content":"unrelated"}}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &later,
+        r#"{"type":"session","version":3,"id":"a-later"}
+{"type":"message","id":"copy","message":{"role":"user","content":"unrelated"}}
+{"type":"message","id":"different","message":{"role":"user","content":"different text"}}
+"#,
+    )
+    .unwrap();
+    let path = dir.0.join("test.db");
+    let mut db = open_import(&path).unwrap();
+    for history in [&excluded, &first, &later] {
+        import(&mut db, Sources::collect(history).unwrap(), &mut Vectors).unwrap();
+    }
+    drop(db);
+    let db = open_search(&path).unwrap();
+    let mut scores = Scores::default();
+    let hits = search(&db, "50%_", 30, &mut Vectors, &mut scores).unwrap();
+    assert_eq!(scores.0, ["unrelated", "different text"]);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].pi_session_id, "z-first");
+    assert_eq!(hits[0].pi_entry_id, "original");
+    assert_eq!(hits[0].kind, "assistant");
+    assert_eq!(hits[0].snippet, "unrelated");
+    assert_eq!(std::path::Path::new(&hits[0].source_path), first);
+    assert_eq!(hits[1].pi_entry_id, "different");
+    assert_eq!(hits[0].cosine_similarity, hits[1].cosine_similarity);
+}
+
+#[test]
+fn shared_embedding_does_not_fill_candidate_slots() {
+    let dir = TestDir::new();
+    let history = dir.0.join("repeated.jsonl");
+    let header = serde_json::json!({"type":"session","version":3,"id":"repeated"});
+    let mut contents = format!("{header}\n");
+    for n in 0..61 {
+        let content = match n {
+            0..32 => "unrelated".to_owned(),
+            60 => "best fragment".to_owned(),
+            _ => format!("distinct text {n}"),
+        };
+        let message = serde_json::json!({
+            "type": "message", "id": format!("entry-{n:02}"),
+            "message": {"role": "user", "content": content}
+        });
+        contents.push_str(&format!("{message}\n"));
+    }
+    fs::write(&history, contents).unwrap();
+    let mut db = open_import(&dir.0.join("test.db")).unwrap();
+    import(&mut db, Sources::collect(&history).unwrap(), &mut Vectors).unwrap();
+
+    let mut scores = Scores::default();
+    let hits = search(&db, "50%_", 30, &mut Vectors, &mut scores).unwrap();
+    assert_eq!(scores.0.len(), 30);
+    assert_eq!(scores.0.iter().filter(|s| *s == "unrelated").count(), 1);
+    assert_eq!(hits.len(), 30);
+    assert_eq!(hits[0].pi_entry_id, "entry-60");
+    assert_eq!(hits[0].snippet, "best fragment");
+}
+
+#[test]
 fn only_user_and_assistant_chunks_reach_reranking() {
     let dir = TestDir::new();
     let excluded = dir.0.join("excluded.jsonl");

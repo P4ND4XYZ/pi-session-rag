@@ -145,13 +145,14 @@ fn empty_partial_and_all_failed_imports_report_their_counts_and_lines() {
 fn cli_search_ranks_multiple_results_and_checks_onnx_contracts() {
     let f = Fixture::new();
     let mut history = HEADER.to_owned();
-    for n in 0..12 {
-        let (role, content) = if n == 11 {
-            ("toolResult", "exact")
-        } else if n == 10 {
-            ("assistant", "related")
-        } else {
-            ("user", "plain")
+    for n in 0..13 {
+        let (role, content) = match n {
+            11 => ("toolResult", "exact".to_owned()),
+            10 => ("assistant", "related".to_owned()),
+            0 | 12 => ("user", "plain".to_owned()),
+            // Unknown tokens have ID 0, keeping the same reranker score
+            // while giving each of these passages a distinct embedding ID.
+            _ => ("user", format!("plain filler-{n}")),
         };
         history.push_str(&format!("{}\n", json!({
             "type":"message","id":format!("entry-{n:02}"),"message":{"role":role,"toolName":"bash","content":content}
@@ -181,7 +182,7 @@ tokenizer = '../../tokenizer.json'
 "#,
     );
     let imported = f.run(&["import", "test.jsonl"], 0);
-    assert_eq!(imported["new_embeddings"], 3);
+    assert_eq!(imported["new_embeddings"], 12);
     assert_eq!(imported["counts"]["created"], 1);
     let missing = f.run(&["search", "query"], 1);
     assert_eq!(missing["error"]["code"], "MODEL_FILE_NOT_FOUND");
@@ -233,6 +234,7 @@ tokenizer = '../../tokenizer.json'
     let all_hits = full["results"].as_array().unwrap();
     assert_eq!(all_hits.len(), 11);
     assert!(all_hits.iter().all(|hit| hit["pi_entry_id"] != "entry-11"));
+    assert!(all_hits.iter().all(|hit| hit["pi_entry_id"] != "entry-12"));
     assert_eq!(
         f.run(&["search", "query", "--limit", "1"], 0)["results"],
         json!([hits[0]])
