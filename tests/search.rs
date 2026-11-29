@@ -52,12 +52,12 @@ fn lexical_fallback_is_literal_and_reranking_deduplicates_before_limit() {
     let dir = TestDir::new();
     let history = dir.0.join("records.jsonl");
     let header = serde_json::json!({"type":"session","version":3,"id":"history"});
-    let message = |id: &str, role: &str, content: String| serde_json::json!({"type":"message","id":id,"message":{"role":role,"toolName":"bash","content":content}});
+    let message = |id: &str, role: &str, content: String| serde_json::json!({"type":"message","id":id,"message":{"role":role,"content":content}});
     let body = format!("first{}\n\nbest fragment", "x".repeat(367));
     let mut contents = format!(
         "{header}\n{}\n{}\n",
         message("multi", "assistant", body),
-        message("zz-exact", "toolResult", "used 50%_today".into()),
+        message("zz-exact", "user", "used 50%_today".into()),
     );
     for n in 0..32 {
         contents.push_str(&format!(
@@ -87,13 +87,112 @@ fn lexical_fallback_is_literal_and_reranking_deduplicates_before_limit() {
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0].pi_session_id, "history");
     assert_eq!(hits[0].pi_entry_id, "zz-exact");
-    assert_eq!(hits[0].kind, "toolResult");
-    assert_eq!(hits[0].tool_name.as_deref(), Some("bash"));
+    assert_eq!(hits[0].kind, "user");
+    assert_eq!(hits[0].snippet, "used 50%_today");
+    assert_eq!(hits[0].cosine_similarity, 0.0);
+    assert_eq!(hits[0].reranker_logit, 30.0);
     assert_eq!(hits[1].pi_entry_id, "multi");
     assert_eq!(hits[1].snippet, "best fragment");
-    assert_eq!(hits[1].tool_name, None);
+    assert_eq!(hits[1].cosine_similarity, 1.0);
+    assert_eq!(hits[1].reranker_logit, 20.0);
     assert_ne!(hits[2].pi_entry_id, "multi");
     assert_eq!(std::path::Path::new(&hits[0].source_path), history);
+}
+
+#[test]
+fn deduplicated_hit_keeps_both_scores_from_the_winning_snippet() {
+    #[derive(Default)]
+    struct NegativeLogits(Vec<String>);
+    impl Reranker for NegativeLogits {
+        fn score(&mut self, query: &str, snippet: &str) -> Result<f32> {
+            self.0.push(snippet.to_owned());
+            Ok(if snippet.contains(query) { -0.5 } else { -2.0 })
+        }
+    }
+
+    let dir = TestDir::new();
+    let history = dir.0.join("multi.jsonl");
+    let header = serde_json::json!({"type":"session","version":3,"id":"history"});
+    // The first paragraph fits in one chunk, but the full message does not.
+    let first = format!("first{}\n\n", "x".repeat(367));
+    let winner = "used 50%_today";
+    let message = serde_json::json!({
+        "type": "message", "id": "multi",
+        "message": {"role": "assistant", "content": format!("{first}{winner}")}
+    });
+    fs::write(&history, format!("{header}\n{message}\n")).unwrap();
+    let path = dir.0.join("test.db");
+    {
+        let mut db = open_import(&path).unwrap();
+        import(&mut db, Sources::collect(&history).unwrap(), &mut Vectors).unwrap();
+    }
+    let db = open_search(&path).unwrap();
+    let mut reranker = NegativeLogits::default();
+    let hits = search(&db, "50%_", 2, &mut Vectors, &mut reranker).unwrap();
+    reranker.0.sort();
+    assert_eq!(reranker.0, [first.as_str(), winner]);
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.pi_entry_id, "multi");
+    assert_eq!(hit.snippet, winner);
+    assert_eq!(hit.cosine_similarity, 0.0);
+    assert_eq!(hit.reranker_logit, -0.5);
+}
+
+#[test]
+fn only_user_and_assistant_chunks_reach_reranking() {
+    let dir = TestDir::new();
+    let excluded = dir.0.join("excluded.jsonl");
+    fs::write(
+        &excluded,
+        r#"{"type":"session","version":3,"id":"excluded"}
+{"type":"message","id":"tool","message":{"role":"toolResult","toolName":"bash","content":"50%_ tool"}}
+{"type":"message","id":"bash","message":{"role":"bashExecution","command":"50%_ bash","output":""}}
+{"type":"branch_summary","id":"branch","summary":"50%_ branch"}
+{"type":"compaction","id":"compaction","summary":"50%_ compaction"}
+{"type":"custom_message","id":"custom","display":true,"content":"50%_ custom"}
+"#,
+    )
+    .unwrap();
+    let path = dir.0.join("test.db");
+    let mut db = open_import(&path).unwrap();
+    import(&mut db, Sources::collect(&excluded).unwrap(), &mut Vectors).unwrap();
+    let kinds_with_chunks: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT e.kind) FROM chunks c JOIN entries e ON c.entry_id = e.id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kinds_with_chunks, 5);
+    let mut scores = Scores::default();
+    // Vectors rejects unexpected query inputs, so neither model may be called.
+    assert!(
+        search(&db, "not the expected query", 30, &mut Vectors, &mut scores)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(scores.0.is_empty());
+
+    let included = dir.0.join("included.jsonl");
+    fs::write(
+        &included,
+        r#"{"type":"session","version":3,"id":"included"}
+{"type":"message","id":"a","message":{"role":"assistant","content":"50%_ assistant"}}
+{"type":"message","id":"u","message":{"role":"user","content":"50%_ user"}}
+"#,
+    )
+    .unwrap();
+    import(&mut db, Sources::collect(&included).unwrap(), &mut Vectors).unwrap();
+    drop(db);
+    let db = open_search(&path).unwrap();
+    let hits = search(&db, "50%_", 30, &mut Vectors, &mut scores).unwrap();
+    scores.0.sort();
+    assert_eq!(scores.0, ["50%_ assistant", "50%_ user"]);
+    assert_eq!(
+        hits.iter().map(|hit| hit.kind.as_str()).collect::<Vec<_>>(),
+        ["assistant", "user"]
+    );
 }
 
 #[test]

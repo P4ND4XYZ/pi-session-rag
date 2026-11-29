@@ -88,7 +88,7 @@ fn execute(command: Command) -> Result<(u8, Value)> {
         Command::Search { query, limit } => {
             let data = DataPaths::resolve()?;
             let conn = db::open_search(&data.db)?;
-            if !search::has_chunks(&conn)? {
+            if !search::has_searchable_chunks(&conn)? {
                 return Ok((0, json!({"status": "ok", "results": []})));
             }
             let mut embedder = OnnxEmbedder::new(data.config.clone());

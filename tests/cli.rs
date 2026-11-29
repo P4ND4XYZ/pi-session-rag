@@ -204,18 +204,24 @@ tokenizer = '../../tokenizer.json'
     let hits = limited["results"].as_array().unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0]["pi_session_id"], "test-session");
-    assert_eq!(hits[0]["pi_entry_id"], "entry-11");
-    assert_eq!(hits[0]["snippet"], "exact");
-    assert_eq!(hits[0]["kind"], "toolResult");
-    assert_eq!(hits[0]["tool_name"], "bash");
+    assert_eq!(hits[0]["pi_entry_id"], "entry-10");
+    assert_eq!(hits[0]["snippet"], "related");
+    assert_eq!(hits[0]["kind"], "assistant");
+    assert_eq!(hits[0]["reranker_logit"].as_f64(), Some(3.0));
     assert_eq!(
         Path::new(hits[0]["source_path"].as_str().unwrap()),
         f.dir.0.join("test.jsonl")
     );
-    assert_eq!(hits[1]["pi_entry_id"], "entry-10");
-    assert_eq!(hits[1]["kind"], "assistant");
-    assert_eq!(hits[1]["snippet"], "related");
-    assert!(hits[1].get("tool_name").is_none());
+    assert_eq!(hits[1]["pi_entry_id"], "entry-00");
+    assert_eq!(hits[1]["kind"], "user");
+    assert_eq!(hits[1]["snippet"], "plain");
+    assert_eq!(hits[1]["reranker_logit"].as_f64(), Some(2.0));
+    for hit in hits {
+        let cosine = hit["cosine_similarity"].as_f64().unwrap();
+        assert!((cosine - 1.0).abs() < 1e-6, "cosine similarity: {cosine}");
+        assert!(hit.get("score").is_none());
+        assert!(hit.get("tool_name").is_none());
+    }
     assert_eq!(
         f.run(&["search", "query"], 0)["results"]
             .as_array()
@@ -223,13 +229,10 @@ tokenizer = '../../tokenizer.json'
             .len(),
         10
     );
-    assert_eq!(
-        f.run_in(&f.data(), &["search", "query", "--limit", "30"], 0)["results"]
-            .as_array()
-            .unwrap()
-            .len(),
-        12
-    );
+    let full = f.run_in(&f.data(), &["search", "query", "--limit", "30"], 0);
+    let all_hits = full["results"].as_array().unwrap();
+    assert_eq!(all_hits.len(), 11);
+    assert!(all_hits.iter().all(|hit| hit["pi_entry_id"] != "entry-11"));
     assert_eq!(
         f.run(&["search", "query", "--limit", "1"], 0)["results"],
         json!([hits[0]])
@@ -250,6 +253,43 @@ tokenizer = '../../tokenizer.json'
     let failure = &failed["error"]["details"]["failures"][0];
     assert_eq!(failure["code"], "MODEL_FILE_NOT_FOUND");
     assert_eq!(failure["details"]["setting"], "embedder.onnx");
+}
+
+#[test]
+fn cli_search_skips_model_configuration_when_only_tool_results_have_chunks() {
+    let f = Fixture::new();
+    let tool = json!({
+        "type":"message","id":"tool","message":{"role":"toolResult","toolName":"bash","content":"exact"}
+    });
+    f.write("tool.jsonl", format!("{HEADER}{tool}\n"));
+    f.write("embedder.onnx", embedder_onnx());
+    f.write("tokenizer.json", tokenizer_json().to_string());
+    let config_path = "appdata/pi_session_rag/config.toml";
+    f.write(
+        config_path,
+        r#"
+[embedder]
+onnx = '../../embedder.onnx'
+tokenizer = '../../tokenizer.json'
+"#,
+    );
+    assert_eq!(f.run(&["import", "tool.jsonl"], 0)["new_embeddings"], 1);
+    {
+        let db = pi_rag::db::open_search(&f.data().join("pi-rag.db")).unwrap();
+        let kinds: Vec<String> = db
+            .prepare("SELECT e.kind FROM chunks c JOIN entries e ON c.entry_id = e.id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kinds, ["toolResult"]);
+    }
+    fs::remove_file(f.dir.0.join(config_path)).unwrap();
+    assert_eq!(
+        f.run(&["search", "exact"], 0),
+        json!({"status":"ok","results":[]})
+    );
 }
 
 fn tokenizer_json() -> Value {
